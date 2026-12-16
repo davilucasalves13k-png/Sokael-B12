@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import http from 'http';
 import { Pool } from 'pg';
 import Redis from 'ioredis';
 import { Worker, Queue } from 'bullmq';
@@ -417,6 +418,15 @@ const commentTimer = setInterval(flushCommentsFromRedis, 5000);
 
 scheduleLikeLoop();
 console.log('Worker SoKael rodando');
+
+// Porta fake só pra o Render não reclamar - Web Service grátis
+const PORT = process.env.PORT || 10000;
+http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('Worker SoKael rodando');
+}).listen(PORT, () => {
+  console.log(`Worker ouvindo na porta ${PORT} (só pra Render)`);
+});
 
 process.on('SIGTERM', async () => {
   clearTimeout(likeTimer);
