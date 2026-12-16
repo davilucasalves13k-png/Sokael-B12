@@ -16,6 +16,7 @@ import { MeiliSearch } from 'meilisearch';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
+const SOKAEL_PROJECT_ID = String(process.env.SOKAEL_PROJECT_ID || 'sokael').trim() || 'sokael';
 
 if (!process.env.DATABASE_URL) {
   console.error('DATABASE_URL nao configurada no ambiente.');
@@ -84,6 +85,96 @@ app.use(
   })
 );
 
+function buildSokaelPostId(internalId) {
+  return `sokael://${SOKAEL_PROJECT_ID}.${String(internalId || '').trim()}.sk`;
+}
+
+function getAuthSecret() {
+  return process.env.BETTER_AUTH_SECRET || process.env.AUTH_SECRET || '';
+}
+
+function signAuthToken({ id, handle, nome }) {
+  const secret = getAuthSecret();
+  if (!secret) {
+    throw new Error('Autenticacao nao configurada no servidor.');
+  }
+  const now = Date.now();
+  const payload = {
+    sub: String(id),
+    handle: String(handle).replace(/^@/, '').trim().toLowerCase(),
+    name: String(nome || handle).trim(),
+    iat: now,
+    exp: now + 30 * 24 * 60 * 60 * 1000
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', secret)
+    .update(encodedPayload)
+    .digest('base64url');
+  return `${encodedPayload}.${signature}`;
+}
+
+function hashSecretValue(rawValue) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(rawValue), salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifySecretValue(rawValue, storedHash) {
+  if (!rawValue || !storedHash || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, originalHex] = parts;
+  if (!salt || !originalHex) return false;
+  const derivedBuf = crypto.scryptSync(String(rawValue), salt, 64);
+  const originalBuf = Buffer.from(originalHex, 'hex');
+  if (derivedBuf.length !== originalBuf.length) return false;
+  return crypto.timingSafeEqual(derivedBuf, originalBuf);
+}
+
+let schemaInitialized = false;
+
+async function ensureDatabaseSchemaColumns() {
+  if (schemaInitialized) return;
+
+  await pgPool.query(`
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS password_hash TEXT,
+      ADD COLUMN IF NOT EXISTS is_adult BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS email TEXT,
+      ADD COLUMN IF NOT EXISTS pin_hash TEXT,
+      ADD COLUMN IF NOT EXISTS gostos TEXT,
+      ADD COLUMN IF NOT EXISTS terms_accepted BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS is_banned BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS ban_reason TEXT,
+      ADD COLUMN IF NOT EXISTS banned_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS is_verified BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS is_private BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS allow_nsfw BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS blur_sensitive BOOLEAN DEFAULT TRUE,
+      ADD COLUMN IF NOT EXISTS settings JSONB DEFAULT '{}'::jsonb,
+      ADD COLUMN IF NOT EXISTS preferences JSONB DEFAULT '{}'::jsonb,
+      ADD COLUMN IF NOT EXISTS profile_status TEXT DEFAULT 'active'
+  `);
+
+  await pgPool.query(`
+    ALTER TABLE posts
+      ADD COLUMN IF NOT EXISTS sokael_id TEXT UNIQUE,
+      ADD COLUMN IF NOT EXISTS visibility TEXT DEFAULT 'public',
+      ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active',
+      ADD COLUMN IF NOT EXISTS is_banned BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS ban_reason TEXT,
+      ADD COLUMN IF NOT EXISTS is_sensitive BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS sensitive_reason TEXT,
+      ADD COLUMN IF NOT EXISTS blur_for_minors BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS creator_banned BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS availability TEXT DEFAULT 'available',
+      ADD COLUMN IF NOT EXISTS created_by_banned_at TIMESTAMPTZ
+  `);
+
+  schemaInitialized = true;
+}
+
 function computeShardId(handle = '') {
   const clean = String(handle).replace(/^@/, '').trim().toLowerCase() || 'anon';
   const digest = crypto.createHash('sha256').update(clean).digest();
@@ -108,6 +199,187 @@ async function getSurvivalMode() {
     const cached = await redis.get('sokael:survival_mode');
     return cached === '1';
   }
+}
+
+function parseBoolFlag(val, fallback = false) {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'string') {
+    const lower = val.trim().toLowerCase();
+    if (lower === 'true' || lower === '1') return true;
+    if (lower === 'false' || lower === '0') return false;
+  }
+  return fallback;
+}
+
+function safeJsonObj(val) {
+  if (!val) return {};
+  if (typeof val === 'object' && !Array.isArray(val)) return val;
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+async function resolveOptionalAuthUser(req) {
+  try {
+    const authHeader = String(req.headers.authorization || '');
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const sessionCookieToken = String(req.headers['x-better-auth-token'] || '').trim();
+    const effectiveToken = token || sessionCookieToken;
+    if (!effectiveToken) return null;
+
+    if (process.env.BETTER_AUTH_URL) {
+      const verifyResp = await fetch(`${process.env.BETTER_AUTH_URL.replace(/\/$/, '')}/api/auth/get-session`, {
+        headers: {
+          Authorization: `Bearer ${effectiveToken}`,
+          Cookie: `better-auth.session_token=${effectiveToken}`
+        }
+      });
+      if (!verifyResp.ok) return null;
+      const sessionData = await verifyResp.json();
+      const authUser = sessionData?.user || sessionData?.session?.user;
+      if (!authUser || !authUser.id) return null;
+      const handle = String(authUser.handle || authUser.username || authUser.email || authUser.id).replace(/^@/, '').trim();
+      return {
+        id: String(authUser.id),
+        handle,
+        nome: String(authUser.name || authUser.nome || handle).trim(),
+        shard_id: computeShardId(handle)
+      };
+    }
+
+    const secret = getAuthSecret();
+    if (!secret) return null;
+    const parts = effectiveToken.split('.');
+    if (parts.length !== 2) return null;
+    const [encodedPayload, signature] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', secret)
+      .update(encodedPayload)
+      .digest('base64url');
+    const sigBuf = Buffer.from(signature);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+    const payload = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8'));
+    if (!payload.sub || (payload.exp && Date.now() > Number(payload.exp))) return null;
+    const handle = String(payload.handle || payload.sub).replace(/^@/, '').trim();
+    return {
+      id: String(payload.sub),
+      handle,
+      nome: String(payload.name || handle).trim(),
+      shard_id: computeShardId(handle)
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function getViewerContext(req) {
+  await ensureDatabaseSchemaColumns();
+  const authUser = await resolveOptionalAuthUser(req);
+  if (!authUser) {
+    return {
+      authenticated: false,
+      userId: null,
+      handle: null,
+      is_adult: false,
+      is_banned: false,
+      is_verified: false,
+      is_private: false,
+      is_admin: false,
+      settings: {},
+      preferences: {}
+    };
+  }
+
+  const { rows } = await pgPool.query(
+    `SELECT id, handle, nome, is_adult, is_banned, is_verified, is_private, settings, preferences
+     FROM users
+     WHERE id = $1
+     LIMIT 1`,
+    [authUser.id]
+  );
+
+  const dbUser = rows[0];
+  const settings = safeJsonObj(dbUser?.settings);
+  const preferences = safeJsonObj(dbUser?.preferences);
+
+  return {
+    authenticated: true,
+    userId: authUser.id,
+    handle: dbUser?.handle || authUser.handle,
+    is_adult: Boolean(dbUser?.is_adult),
+    is_banned: Boolean(dbUser?.is_banned),
+    is_verified: Boolean(dbUser?.is_verified),
+    is_private: Boolean(dbUser?.is_private),
+    is_admin: Boolean(settings.is_admin),
+    settings,
+    preferences
+  };
+}
+
+function shapePostForViewer(post, isAdultViewer, survivalMode) {
+  const internalId = String(post.id || '');
+  const sokaelId = String(post.sokael_id || buildSokaelPostId(internalId));
+  const isBanned = Boolean(post.is_banned);
+  const creatorBanned = Boolean(post.creator_banned);
+  const isSensitive = Boolean(post.is_sensitive);
+  const blurForMinors = Boolean(post.blur_for_minors);
+  const status = String(post.status || (isBanned ? 'banned' : 'active'));
+  const visibility = String(post.visibility || 'public');
+  const availability = creatorBanned
+    ? 'unavailable'
+    : String(post.availability || (isBanned ? 'removed' : 'available'));
+
+  const likesVal = Math.max(0, Number(post.likes || 0));
+  const commentsVal = Math.max(0, Number(post.comments_count || 0));
+
+  const shouldBlur = !isAdultViewer && (blurForMinors || isSensitive);
+
+  if (shouldBlur) {
+    return {
+      ...post,
+      id: internalId,
+      sokael_id: sokaelId,
+      blurred: true,
+      media_url: null,
+      texto_preview: 'Conteúdo sensível para maiores de 18',
+      is_sensitive: isSensitive,
+      blur_for_minors: blurForMinors,
+      is_banned: isBanned,
+      creator_banned: creatorBanned,
+      status,
+      visibility,
+      availability,
+      likes: likesVal,
+      comments_count: commentsVal,
+      likesFormatted: formatCounterDisplay(likesVal, survivalMode),
+      commentsCountFormatted: formatCounterDisplay(commentsVal, survivalMode)
+    };
+  }
+
+  return {
+    ...post,
+    id: internalId,
+    sokael_id: sokaelId,
+    blurred: false,
+    is_sensitive: isSensitive,
+    blur_for_minors: blurForMinors,
+    is_banned: isBanned,
+    creator_banned: creatorBanned,
+    status,
+    visibility,
+    availability,
+    likes: likesVal,
+    comments_count: commentsVal,
+    likesFormatted: formatCounterDisplay(likesVal, survivalMode),
+    commentsCountFormatted: formatCounterDisplay(commentsVal, survivalMode)
+  };
 }
 
 async function authenticateBetterAuth(req, res, next) {
@@ -152,7 +424,7 @@ async function authenticateBetterAuth(req, res, next) {
       return next();
     }
 
-    const secret = process.env.BETTER_AUTH_SECRET || process.env.AUTH_SECRET;
+    const secret = getAuthSecret();
     if (!secret) {
       return res.status(503).json({ ok: false, error: 'Autenticacao nao configurada no servidor.' });
     }
@@ -193,6 +465,7 @@ async function authenticateBetterAuth(req, res, next) {
 }
 
 async function ensureUserRecord(user) {
+  await ensureDatabaseSchemaColumns();
   await pgPool.query(
     `INSERT INTO users (id, handle, nome, avatar_url, shard_id)
      VALUES ($1, $2, $3, $4, $5)
@@ -321,6 +594,341 @@ async function uploadStreamMediaFromFile(file, postId, survivalMode) {
   throw new Error('Tipo de arquivo nao suportado.');
 }
 
+app.post('/auth/signup', async (req, res) => {
+  try {
+    await ensureDatabaseSchemaColumns();
+
+    const body = req.body || {};
+    const termsAccepted = body.terms_accepted === true;
+    if (!termsAccepted) {
+      return res.status(400).json({ ok: false, error: 'Precisa aceitar os termos' });
+    }
+
+    const nome = String(body.nome || '').trim();
+    const handle = String(body.handle || '').replace(/^@/, '').trim().toLowerCase();
+    const password = String(body.password || '');
+
+    if (!nome || !handle || !password) {
+      return res.status(400).json({ ok: false, error: 'Nome, handle e senha sao obrigatorios.' });
+    }
+
+    if (!/^[a-z0-9_]{3,20}$/.test(handle)) {
+      return res.status(400).json({ ok: false, error: 'Handle deve ter 3-20 caracteres (a-z, 0-9, _).' });
+    }
+
+    if (password.length < 6) {
+      return res.status(400).json({ ok: false, error: 'Senha deve ter no minimo 6 caracteres.' });
+    }
+
+    const existingHandle = await pgPool.query(
+      'SELECT id FROM users WHERE LOWER(handle) = LOWER($1) LIMIT 1',
+      [handle]
+    );
+    if (existingHandle.rows.length > 0) {
+      return res.status(400).json({ ok: false, error: 'Handle já existe' });
+    }
+
+    const rawEmail = body.email !== undefined && body.email !== null ? String(body.email).trim().toLowerCase() : '';
+    const email = rawEmail ? rawEmail : null;
+
+    const rawPin = body.pin !== undefined && body.pin !== null ? String(body.pin).trim() : '';
+    let pinHash = null;
+    if (rawPin) {
+      if (!/^\d{4,6}$/.test(rawPin)) {
+        return res.status(400).json({ ok: false, error: 'PIN deve ter de 4 a 6 numeros.' });
+      }
+      pinHash = hashSecretValue(rawPin);
+    }
+
+    const isAdult = Boolean(body.isAdult);
+    const gostos = Array.isArray(body.gostos)
+      ? body.gostos.map(g => String(g).trim()).filter(Boolean).join(', ')
+      : body.gostos !== undefined && body.gostos !== null
+        ? String(body.gostos).trim()
+        : '';
+
+    const passwordHash = hashSecretValue(password);
+    const userId = `acc_${crypto.randomBytes(8).toString('hex')}`;
+    const shardId = computeShardId(handle);
+
+    await pgPool.query(
+      `INSERT INTO users (
+         id, handle, nome, avatar_url, shard_id,
+         password_hash, is_adult, email, pin_hash, gostos, terms_accepted
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [
+        userId,
+        handle,
+        nome,
+        null,
+        shardId,
+        passwordHash,
+        isAdult,
+        email,
+        pinHash,
+        gostos || null,
+        true
+      ]
+    );
+
+    const token = signAuthToken({ id: userId, handle, nome });
+
+    return res.status(201).json({
+      ok: true,
+      token,
+      user: {
+        id: userId,
+        handle,
+        nome
+      }
+    });
+  } catch (err) {
+    if (err && err.message === 'Autenticacao nao configurada no servidor.') {
+      return res.status(503).json({ ok: false, error: err.message });
+    }
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/auth/login', async (req, res) => {
+  try {
+    await ensureDatabaseSchemaColumns();
+
+    const body = req.body || {};
+    const rawEmail = body.email !== undefined && body.email !== null ? String(body.email).trim().toLowerCase() : '';
+    const rawHandle = body.handle !== undefined && body.handle !== null ? String(body.handle).replace(/^@/, '').trim().toLowerCase() : '';
+    const password = body.password !== undefined && body.password !== null ? String(body.password) : '';
+    const pin = body.pin !== undefined && body.pin !== null ? String(body.pin).trim() : '';
+
+    if ((!rawEmail && !rawHandle) || (!password && !pin)) {
+      return res.status(401).json({ ok: false, error: 'Usuário ou senha inválidos' });
+    }
+
+    let queryRes;
+    if (rawEmail) {
+      queryRes = await pgPool.query(
+        'SELECT id, handle, nome, password_hash, pin_hash FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+        [rawEmail]
+      );
+    } else {
+      queryRes = await pgPool.query(
+        'SELECT id, handle, nome, password_hash, pin_hash FROM users WHERE LOWER(handle) = LOWER($1) LIMIT 1',
+        [rawHandle]
+      );
+    }
+
+    const userRow = queryRes.rows[0];
+    if (!userRow) {
+      return res.status(401).json({ ok: false, error: 'Usuário ou senha inválidos' });
+    }
+
+    let authenticated = false;
+    if (password) {
+      authenticated = verifySecretValue(password, userRow.password_hash);
+    } else if (pin) {
+      authenticated = verifySecretValue(pin, userRow.pin_hash);
+    }
+
+    if (!authenticated) {
+      return res.status(401).json({ ok: false, error: 'Usuário ou senha inválidos' });
+    }
+
+    const cleanHandle = String(userRow.handle || '').replace(/^@/, '').trim().toLowerCase();
+    const cleanNome = String(userRow.nome || cleanHandle).trim();
+    const token = signAuthToken({ id: userRow.id, handle: cleanHandle, nome: cleanNome });
+
+    return res.status(200).json({
+      ok: true,
+      token,
+      user: {
+        id: userRow.id,
+        handle: cleanHandle,
+        nome: cleanNome
+      }
+    });
+  } catch (err) {
+    if (err && err.message === 'Autenticacao nao configurada no servidor.') {
+      return res.status(503).json({ ok: false, error: err.message });
+    }
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/me/settings', authenticateBetterAuth, async (req, res) => {
+  try {
+    await ensureUserRecord(req.authUser);
+    const { rows } = await pgPool.query(
+      `SELECT settings, preferences, is_adult, is_banned, is_verified, is_private
+       FROM users
+       WHERE id = $1
+       LIMIT 1`,
+      [req.authUser.id]
+    );
+    const u = rows[0] || {};
+    return res.json({
+      ok: true,
+      settings: safeJsonObj(u.settings),
+      preferences: safeJsonObj(u.preferences),
+      is_adult: Boolean(u.is_adult),
+      is_banned: Boolean(u.is_banned),
+      is_verified: Boolean(u.is_verified),
+      is_private: Boolean(u.is_private)
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/me/settings', authenticateBetterAuth, async (req, res) => {
+  try {
+    await ensureUserRecord(req.authUser);
+    const body = req.body || {};
+
+    const { rows } = await pgPool.query(
+      `SELECT settings, preferences, is_adult, is_banned, is_verified, is_private
+       FROM users
+       WHERE id = $1
+       LIMIT 1`,
+      [req.authUser.id]
+    );
+    const current = rows[0] || {};
+    const currentSettings = safeJsonObj(current.settings);
+    const currentPreferences = safeJsonObj(current.preferences);
+
+    const incomingSettings = body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings)
+      ? body.settings
+      : {};
+    const incomingPreferences = body.preferences && typeof body.preferences === 'object' && !Array.isArray(body.preferences)
+      ? body.preferences
+      : {};
+
+    const mergedSettings = { ...currentSettings, ...incomingSettings };
+    const mergedPreferences = { ...currentPreferences, ...incomingPreferences };
+
+    const nextIsPrivate = body.is_private !== undefined
+      ? parseBoolFlag(body.is_private, Boolean(current.is_private))
+      : Boolean(current.is_private);
+
+    const updatedRes = await pgPool.query(
+      `UPDATE users
+       SET settings = $1::jsonb,
+           preferences = $2::jsonb,
+           is_private = $3
+       WHERE id = $4
+       RETURNING settings, preferences, is_adult, is_banned, is_verified, is_private`,
+      [JSON.stringify(mergedSettings), JSON.stringify(mergedPreferences), nextIsPrivate, req.authUser.id]
+    );
+
+    const updated = updatedRes.rows[0] || {};
+    return res.json({
+      ok: true,
+      settings: safeJsonObj(updated.settings),
+      preferences: safeJsonObj(updated.preferences),
+      is_adult: Boolean(updated.is_adult),
+      is_banned: Boolean(updated.is_banned),
+      is_verified: Boolean(updated.is_verified),
+      is_private: Boolean(updated.is_private)
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/admin/ban-post', authenticateBetterAuth, async (req, res) => {
+  try {
+    const viewer = await getViewerContext(req);
+    if (!viewer.is_admin) {
+      return res.status(403).json({ ok: false, error: 'Acesso restrito a administradores.' });
+    }
+
+    const body = req.body || {};
+    const sokaelId = String(body.sokael_id || '').trim();
+    const banReason = body.ban_reason !== undefined && body.ban_reason !== null ? String(body.ban_reason).trim() : null;
+
+    if (!sokaelId) {
+      return res.status(400).json({ ok: false, error: 'sokael_id obrigatorio.' });
+    }
+
+    const { rows } = await pgPool.query(
+      `UPDATE posts
+       SET is_banned = TRUE,
+           status = 'banned',
+           availability = 'removed',
+           ban_reason = COALESCE($2, ban_reason)
+       WHERE sokael_id = $1 OR id = $1
+       RETURNING id, sokael_id, status, availability, is_banned, ban_reason`,
+      [sokaelId, banReason]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({ ok: false, error: 'Post nao encontrado.' });
+    }
+
+    await redis.del('sokael:feed_cache:v1');
+
+    return res.json({
+      ok: true,
+      post: rows[0]
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/admin/ban-user', authenticateBetterAuth, async (req, res) => {
+  try {
+    const viewer = await getViewerContext(req);
+    if (!viewer.is_admin) {
+      return res.status(403).json({ ok: false, error: 'Acesso restrito a administradores.' });
+    }
+
+    const body = req.body || {};
+    const handle = String(body.handle || '').replace(/^@/, '').trim().toLowerCase();
+    const banReason = body.ban_reason !== undefined && body.ban_reason !== null ? String(body.ban_reason).trim() : null;
+
+    if (!handle) {
+      return res.status(400).json({ ok: false, error: 'handle obrigatorio.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const userRes = await pgPool.query(
+      `UPDATE users
+       SET is_banned = TRUE,
+           ban_reason = COALESCE($2, ban_reason),
+           banned_at = $3
+       WHERE LOWER(handle) = LOWER($1)
+       RETURNING id, handle, is_banned, ban_reason, banned_at`,
+      [handle, banReason, nowIso]
+    );
+
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({ ok: false, error: 'Usuario nao encontrado.' });
+    }
+
+    const targetUser = userRes.rows[0];
+    const postsRes = await pgPool.query(
+      `UPDATE posts
+       SET creator_banned = TRUE,
+           availability = 'unavailable',
+           created_by_banned_at = $2
+       WHERE user_id = $1 OR LOWER(COALESCE((SELECT handle FROM users u WHERE u.id = posts.user_id), '')) = LOWER($3)
+       RETURNING id`,
+      [targetUser.id, nowIso, handle]
+    );
+
+    await redis.del('sokael:feed_cache:v1');
+
+    return res.json({
+      ok: true,
+      user: targetUser,
+      affected_posts: postsRes.rowCount || 0
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.get('/health', async (_req, res) => {
   try {
     await pgPool.query('SELECT 1');
@@ -337,6 +945,30 @@ app.post('/postar', authenticateBetterAuth, upload.any(), async (req, res) => {
   try {
     await ensureUserRecord(req.authUser);
 
+    const userRowRes = await pgPool.query(
+      'SELECT is_adult, is_banned FROM users WHERE id = $1 LIMIT 1',
+      [req.authUser.id]
+    );
+    const authorRecord = userRowRes.rows[0] || {};
+    if (authorRecord.is_banned) {
+      cleanupTempFiles(files);
+      return res.status(403).json({ ok: false, error: 'Usuário banido' });
+    }
+
+    const isAuthorAdult = Boolean(authorRecord.is_adult);
+    const requestedSensitive = parseBoolFlag(req.body.is_sensitive, false);
+    const requestedBlurForMinors = parseBoolFlag(req.body.blur_for_minors, false);
+
+    const isSensitive = isAuthorAdult ? requestedSensitive : false;
+    const blurForMinors = isAuthorAdult ? requestedBlurForMinors : false;
+    const sensitiveReason = req.body.sensitive_reason !== undefined && req.body.sensitive_reason !== null
+      ? String(req.body.sensitive_reason).trim() || null
+      : null;
+
+    const allowedVisibilities = new Set(['public', 'followers', 'private', 'unlisted']);
+    const rawVisibility = String(req.body.visibility || 'public').trim().toLowerCase();
+    const visibility = allowedVisibilities.has(rawVisibility) ? rawVisibility : 'public';
+
     const survivalMode = await getSurvivalMode();
     const texto = String(req.body.texto || '').trim();
     const topic = String(req.body.topic || 'geral').trim().replace(/^#/, '') || 'geral';
@@ -352,6 +984,7 @@ app.post('/postar', authenticateBetterAuth, upload.any(), async (req, res) => {
     }
 
     const postId = `post_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const sokaelId = buildSokaelPostId(postId);
     const createdAt = new Date().toISOString();
 
     let mediaPayload = null;
@@ -368,12 +1001,23 @@ app.post('/postar', authenticateBetterAuth, upload.any(), async (req, res) => {
 
     const optimisticPost = {
       id: postId,
+      sokael_id: sokaelId,
       user_id: req.authUser.id,
       handle: req.authUser.handle,
       nome: req.authUser.nome,
       texto,
       media_url: mediaPayload,
       topic,
+      visibility,
+      status: 'active',
+      is_banned: false,
+      ban_reason: null,
+      is_sensitive: isSensitive,
+      sensitive_reason: sensitiveReason,
+      blur_for_minors: blurForMinors,
+      creator_banned: false,
+      availability: 'available',
+      created_by_banned_at: null,
       likes: 0,
       reposts: 0,
       comments_count: 0,
@@ -526,85 +1170,183 @@ app.post('/telemetry/ignore', async (_req, res) => {
   return res.status(204).send();
 });
 
-app.get('/feed', async (_req, res) => {
+app.get('/post/:lookupId', async (req, res) => {
   try {
+    await ensureDatabaseSchemaColumns();
+    const lookupId = decodeURIComponent(String(req.params.lookupId || '')).trim();
+    if (!lookupId) {
+      return res.status(400).json({ ok: false, error: 'Identificador de post obrigatorio.' });
+    }
+
+    const { rows } = await pgPool.query(
+      `SELECT p.id, p.sokael_id, p.user_id, p.texto, p.media_url, p.topic,
+              p.visibility, p.status, p.is_banned, p.ban_reason,
+              p.is_sensitive, p.sensitive_reason, p.blur_for_minors,
+              p.creator_banned, p.availability, p.created_by_banned_at,
+              p.likes, p.reposts, p.comments_count, p.shard_id, p.created_at,
+              u.handle, u.nome, u.avatar_url, u.is_banned AS user_is_banned
+       FROM posts p
+       LEFT JOIN users u ON u.id = p.user_id
+       WHERE p.sokael_id = $1 OR p.id = $1
+       LIMIT 1`,
+      [lookupId]
+    );
+
+    let postRow = rows[0];
+    if (!postRow) {
+      const recentCache = await redis.lrange('sokael:recent_posts_cache', 0, 99);
+      for (const item of recentCache) {
+        try {
+          const parsed = JSON.parse(item);
+          const candidateSokael = parsed.sokael_id || buildSokaelPostId(parsed.id);
+          if (parsed.id === lookupId || candidateSokael === lookupId) {
+            postRow = parsed;
+            break;
+          }
+        } catch {
+          // ignora entrada invalida
+        }
+      }
+    }
+
+    if (!postRow) {
+      return res.status(404).json({ ok: false, error: 'Post nao encontrado.' });
+    }
+
+    const sokaelId = String(postRow.sokael_id || buildSokaelPostId(postRow.id));
+    const isBanned = Boolean(postRow.is_banned) || String(postRow.status || '').toLowerCase() === 'banned';
+
+    if (isBanned) {
+      return res.status(410).json({
+        ok: false,
+        status: 'banned',
+        ban_reason: postRow.ban_reason || null,
+        sokael_id: sokaelId,
+        availability: 'removed'
+      });
+    }
+
+    const viewer = await getViewerContext(req);
+    const survivalMode = await getSurvivalMode();
+    const rawLikes = await redis.get(`post:${postRow.id}:likes`);
+    const rawComments = await redis.get(`post:${postRow.id}:comments_count`);
+
+    const mergedPost = {
+      ...postRow,
+      sokael_id: sokaelId,
+      creator_banned: Boolean(postRow.creator_banned || postRow.user_is_banned),
+      likes: rawLikes !== null && rawLikes !== undefined ? Math.max(0, Number(rawLikes) || 0) : Math.max(0, Number(postRow.likes || 0)),
+      comments_count: rawComments !== null && rawComments !== undefined ? Math.max(0, Number(rawComments) || 0) : Math.max(0, Number(postRow.comments_count || 0))
+    };
+
+    const shaped = shapePostForViewer(mergedPost, viewer.is_adult, survivalMode);
+    return res.json({
+      ok: true,
+      post: shaped
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/feed', async (req, res) => {
+  try {
+    const viewer = await getViewerContext(req);
     const survivalMode = await getSurvivalMode();
     const cacheTtlSec = survivalMode ? 300 : 30;
     const cacheKey = 'sokael:feed_cache:v1';
 
+    let basePosts = null;
     const cachedRaw = await redis.get(cacheKey);
     if (cachedRaw) {
-      const parsed = JSON.parse(cachedRaw);
-      return res.json({
-        ok: true,
-        cached: true,
-        survivalMode,
-        posts: parsed.map(p => ({
-          ...p,
-          likesFormatted: formatCounterDisplay(p.likes, survivalMode),
-          commentsCountFormatted: formatCounterDisplay(p.comments_count, survivalMode)
-        }))
-      });
-    }
-
-    const { rows } = await pgPool.query(
-      `SELECT p.id, p.user_id, p.texto, p.media_url, p.topic, p.likes, p.reposts, p.comments_count, p.shard_id, p.created_at,
-              u.handle, u.nome, u.avatar_url
-       FROM posts p
-       LEFT JOIN users u ON u.id = p.user_id
-       ORDER BY p.created_at DESC
-       LIMIT 50`
-    );
-
-    const recentCache = await redis.lrange('sokael:recent_posts_cache', 0, 49);
-    const recentParsed = recentCache.map(item => JSON.parse(item));
-
-    const mapById = new Map();
-    for (const item of [...recentParsed, ...rows]) {
-      if (item && item.id && !mapById.has(item.id)) {
-        mapById.set(item.id, item);
+      try {
+        const parsed = JSON.parse(cachedRaw);
+        if (Array.isArray(parsed)) {
+          basePosts = parsed;
+        }
+      } catch {
+        basePosts = null;
       }
     }
 
-    const merged = Array.from(mapById.values())
-      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
-      .slice(0, 50);
+    if (!basePosts) {
+      const { rows } = await pgPool.query(
+        `SELECT p.id, p.sokael_id, p.user_id, p.texto, p.media_url, p.topic,
+                p.visibility, p.status, p.is_banned, p.ban_reason,
+                p.is_sensitive, p.sensitive_reason, p.blur_for_minors,
+                p.creator_banned, p.availability, p.created_by_banned_at,
+                p.likes, p.reposts, p.comments_count, p.shard_id, p.created_at,
+                u.handle, u.nome, u.avatar_url, u.is_banned AS user_is_banned
+         FROM posts p
+         LEFT JOIN users u ON u.id = p.user_id
+         ORDER BY p.created_at DESC
+         LIMIT 50`
+      );
 
-    const likeKeys = merged.map(p => `post:${p.id}:likes`);
-    const commentKeys = merged.map(p => `post:${p.id}:comments_count`);
+      const recentCache = await redis.lrange('sokael:recent_posts_cache', 0, 49);
+      const recentParsed = recentCache.map(item => JSON.parse(item));
 
-    const [likeValues, commentValues] = await Promise.all([
-      likeKeys.length > 0 ? redis.mget(...likeKeys) : Promise.resolve([]),
-      commentKeys.length > 0 ? redis.mget(...commentKeys) : Promise.resolve([])
-    ]);
+      const mapById = new Map();
+      for (const item of [...recentParsed, ...rows]) {
+        if (item && item.id && !mapById.has(item.id)) {
+          mapById.set(item.id, {
+            ...item,
+            sokael_id: item.sokael_id || buildSokaelPostId(item.id),
+            creator_banned: Boolean(item.creator_banned || item.user_is_banned)
+          });
+        }
+      }
 
-    const enriched = merged.map((post, idx) => {
-      const rawLike = likeValues[idx];
-      const likesVal = rawLike !== null && rawLike !== undefined
-        ? Math.max(0, Number(rawLike) || 0)
-        : Math.max(0, Number(post.likes || 0));
+      const merged = Array.from(mapById.values())
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+        .slice(0, 50);
 
-      const rawCmt = commentValues[idx];
-      const commentsVal = rawCmt !== null && rawCmt !== undefined
-        ? Math.max(0, Number(rawCmt) || 0)
-        : Math.max(0, Number(post.comments_count || 0));
+      const likeKeys = merged.map(p => `post:${p.id}:likes`);
+      const commentKeys = merged.map(p => `post:${p.id}:comments_count`);
 
-      return {
-        ...post,
-        likes: likesVal,
-        comments_count: commentsVal,
-        likesFormatted: formatCounterDisplay(likesVal, survivalMode),
-        commentsCountFormatted: formatCounterDisplay(commentsVal, survivalMode)
-      };
-    });
+      const [likeValues, commentValues] = await Promise.all([
+        likeKeys.length > 0 ? redis.mget(...likeKeys) : Promise.resolve([]),
+        commentKeys.length > 0 ? redis.mget(...commentKeys) : Promise.resolve([])
+      ]);
 
-    await redis.set(cacheKey, JSON.stringify(enriched), 'EX', cacheTtlSec);
+      basePosts = merged.map((post, idx) => {
+        const rawLike = likeValues[idx];
+        const likesVal = rawLike !== null && rawLike !== undefined
+          ? Math.max(0, Number(rawLike) || 0)
+          : Math.max(0, Number(post.likes || 0));
+
+        const rawCmt = commentValues[idx];
+        const commentsVal = rawCmt !== null && rawCmt !== undefined
+          ? Math.max(0, Number(rawCmt) || 0)
+          : Math.max(0, Number(post.comments_count || 0));
+
+        return {
+          ...post,
+          sokael_id: post.sokael_id || buildSokaelPostId(post.id),
+          likes: likesVal,
+          comments_count: commentsVal
+        };
+      });
+
+      await redis.set(cacheKey, JSON.stringify(basePosts), 'EX', cacheTtlSec);
+    }
+
+    const filteredPosts = basePosts
+      .filter(p => {
+        const st = String(p.status || 'active').toLowerCase();
+        const av = String(p.availability || 'available').toLowerCase();
+        if (Boolean(p.is_banned)) return false;
+        if (st === 'banned' || st === 'deleted') return false;
+        if (av === 'removed') return false;
+        return true;
+      })
+      .map(p => shapePostForViewer(p, viewer.is_adult, survivalMode));
 
     return res.json({
       ok: true,
-      cached: false,
+      cached: Boolean(cachedRaw),
       survivalMode,
-      posts: enriched
+      posts: filteredPosts
     });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
@@ -613,6 +1355,7 @@ app.get('/feed', async (_req, res) => {
 
 app.get('/search', async (req, res) => {
   try {
+    const viewer = await getViewerContext(req);
     const survivalMode = await getSurvivalMode();
     if (survivalMode) {
       return res.status(503).json({
@@ -643,10 +1386,31 @@ app.get('/search', async (req, res) => {
       }
     }
 
+    const filteredHits = hits
+      .filter(h => {
+        const st = String(h.status || 'active').toLowerCase();
+        const av = String(h.availability || 'available').toLowerCase();
+        if (Boolean(h.is_banned)) return false;
+        if (st === 'banned' || st === 'deleted') return false;
+        if (av === 'removed') return false;
+        return true;
+      })
+      .map(h => {
+        const internalId = String(h.id || '');
+        const sokaelId = String(h.sokael_id || buildSokaelPostId(internalId));
+        return {
+          ...h,
+          id: internalId,
+          sokael_id: sokaelId,
+          creator_banned: Boolean(h.creator_banned),
+          availability: h.creator_banned ? 'unavailable' : (h.availability || 'available')
+        };
+      });
+
     return res.json({
       ok: true,
       query: q,
-      hits,
+      hits: filteredHits,
       trending: await getTrendingTopics()
     });
   } catch (err) {
