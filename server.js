@@ -11,7 +11,7 @@ import sharp from 'sharp';
 import { Pool } from 'pg';
 import Redis from 'ioredis';
 import { Queue } from 'bullmq';
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { v2 as cloudinary } from 'cloudinary';
 import { MeiliSearch } from 'meilisearch';
 
 const app = express();
@@ -37,18 +37,12 @@ const mainQueue = new Queue('sokael-events', {
   connection: new Redis(redisUrl, { maxRetriesPerRequest: null })
 });
 
-const r2Client = new S3Client({
-  region: process.env.S3_REGION || 'auto',
-  endpoint: process.env.S3_ENDPOINT,
-  forcePathStyle: process.env.S3_FORCE_PATH_STYLE === 'true',
-  credentials: {
-    accessKeyId: process.env.S3_ACCESS_KEY || '',
-    secretAccessKey: process.env.S3_SECRET_KEY || ''
-  }
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || '',
+  api_key: process.env.CLOUDINARY_API_KEY || '',
+  api_secret: process.env.CLOUDINARY_API_SECRET || '',
+  secure: true
 });
-
-const bucketName = process.env.S3_BUCKET || 'sokael-media';
-const publicMediaBase = String(process.env.S3_PUBLIC_URL || '').replace(/\/$/, '');
 
 const meili = process.env.MEILI_HOST
   ? new MeiliSearch({
@@ -485,11 +479,31 @@ function cleanupTempFiles(files = []) {
   }
 }
 
-async function processPhotoVariantsFromFile(file, postId, survivalMode) {
-  if (file.size > 2 * 1024 * 1024) {
-    throw new Error('Foto excede 2MB apos compressao.');
-  }
+function uploadBufferToCloudinary(buffer, options = {}) {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(options, (error, result) => {
+      if (error || !result || !result.secure_url) {
+        return reject(error || new Error('Falha ao enviar midia para o Cloudinary.'));
+      }
+      return resolve(result);
+    });
+    stream.end(buffer);
+  });
+}
 
+function uploadFileStreamToCloudinary(filePath, options = {}) {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(options, (error, result) => {
+      if (error || !result || !result.secure_url) {
+        return reject(error || new Error('Falha ao enviar midia para o Cloudinary.'));
+      }
+      return resolve(result);
+    });
+    fs.createReadStream(filePath).on('error', reject).pipe(stream);
+  });
+}
+
+async function processPhotoVariantsFromFile(file, postId, survivalMode) {
   const thumbBuf = await sharp(file.path)
     .resize(120, 120, { fit: 'cover' })
     .blur(8)
@@ -501,6 +515,10 @@ async function processPhotoVariantsFromFile(file, postId, survivalMode) {
     .jpeg({ quality: 75 })
     .toBuffer();
 
+  if (feedBuf.length > 2 * 1024 * 1024) {
+    throw new Error('Foto excede 2MB apos compressao.');
+  }
+
   const fullBuf = survivalMode
     ? feedBuf
     : await sharp(file.path)
@@ -508,29 +526,36 @@ async function processPhotoVariantsFromFile(file, postId, survivalMode) {
         .jpeg({ quality: 82 })
         .toBuffer();
 
-  const variants = [
-    { key: `posts/${postId}/thumb.jpg`, body: thumbBuf },
-    { key: `posts/${postId}/feed.jpg`, body: feedBuf },
-    { key: `posts/${postId}/full.jpg`, body: fullBuf }
-  ];
+  const [thumbRes, feedRes, fullRes] = await Promise.all([
+    uploadBufferToCloudinary(thumbBuf, {
+      folder: `sokael/posts/${postId}`,
+      public_id: 'thumb',
+      resource_type: 'image',
+      format: 'jpg',
+      overwrite: true
+    }),
+    uploadBufferToCloudinary(feedBuf, {
+      folder: `sokael/posts/${postId}`,
+      public_id: 'feed',
+      resource_type: 'image',
+      format: 'jpg',
+      overwrite: true
+    }),
+    uploadBufferToCloudinary(fullBuf, {
+      folder: `sokael/posts/${postId}`,
+      public_id: 'full',
+      resource_type: 'image',
+      format: 'jpg',
+      overwrite: true
+    })
+  ]);
 
-  const urls = {};
-  const fields = ['thumb', 'feed', 'full'];
-
-  for (let i = 0; i < variants.length; i++) {
-    const v = variants[i];
-    await r2Client.send(
-      new PutObjectCommand({
-        Bucket: bucketName,
-        Key: v.key,
-        Body: v.body,
-        ContentType: 'image/jpeg'
-      })
-    );
-    urls[fields[i]] = publicMediaBase ? `${publicMediaBase}/${v.key}` : v.key;
-  }
-
-  return urls;
+  return {
+    thumb: thumbRes.secure_url,
+    feed: feedRes.secure_url,
+    full: fullRes.secure_url,
+    secure_url: fullRes.secure_url
+  };
 }
 
 async function uploadStreamMediaFromFile(file, postId, survivalMode) {
@@ -549,44 +574,50 @@ async function uploadStreamMediaFromFile(file, postId, survivalMode) {
       throw new Error('Video excede 20MB.');
     }
     const ext = mime.includes('webm') ? 'webm' : 'mp4';
-    const key = `posts/${postId}/video.${ext}`;
-    const stream = fs.createReadStream(file.path);
+    const result = await uploadFileStreamToCloudinary(file.path, {
+      folder: `sokael/posts/${postId}`,
+      public_id: 'video',
+      resource_type: 'video',
+      format: ext,
+      overwrite: true
+    });
 
-    await r2Client.send(
-      new PutObjectCommand({
-        Bucket: bucketName,
-        Key: key,
-        Body: stream,
-        ContentLength: file.size,
-        ContentType: mime
-      })
-    );
+    if (typeof result.duration === 'number' && result.duration > 30) {
+      if (result.public_id) {
+        await cloudinary.uploader.destroy(result.public_id, { resource_type: 'video' }).catch(() => {});
+      }
+      throw new Error('Video excede o limite de 30 segundos.');
+    }
 
     return {
       type: 'video',
-      url: publicMediaBase ? `${publicMediaBase}/${key}` : key,
+      url: result.secure_url,
+      secure_url: result.secure_url,
       maxDurationSec: 30
     };
   }
 
   if (mime.startsWith('audio/')) {
     const ext = mime.includes('ogg') ? 'ogg' : 'mp3';
-    const key = `posts/${postId}/audio.${ext}`;
-    const stream = fs.createReadStream(file.path);
+    const result = await uploadFileStreamToCloudinary(file.path, {
+      folder: `sokael/posts/${postId}`,
+      public_id: 'audio',
+      resource_type: 'video',
+      format: ext,
+      overwrite: true
+    });
 
-    await r2Client.send(
-      new PutObjectCommand({
-        Bucket: bucketName,
-        Key: key,
-        Body: stream,
-        ContentLength: file.size,
-        ContentType: mime
-      })
-    );
+    if (typeof result.duration === 'number' && result.duration > 60) {
+      if (result.public_id) {
+        await cloudinary.uploader.destroy(result.public_id, { resource_type: 'video' }).catch(() => {});
+      }
+      throw new Error('Audio excede o limite de 60 segundos.');
+    }
 
     return {
       type: 'audio',
-      url: publicMediaBase ? `${publicMediaBase}/${key}` : key,
+      url: result.secure_url,
+      secure_url: result.secure_url,
       maxDurationSec: 60
     };
   }
@@ -994,7 +1025,7 @@ app.post('/postar', authenticateBetterAuth, upload.any(), async (req, res) => {
         const up = await uploadStreamMediaFromFile(f, postId, survivalMode);
         uploadedList.push(up);
       }
-      mediaPayload = uploadedList.length === 1 ? uploadedList[0] : { type: 'gallery', items: uploadedList };
+      mediaPayload = uploadedList.length === 1 ? uploadedList[0].secure_url : uploadedList.map(item => item.secure_url);
     }
 
     cleanupTempFiles(files);
