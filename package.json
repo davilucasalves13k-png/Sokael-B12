@@ -1,25 +1,21 @@
 {
-  "name": "sokael-api",
-  "version": "1.0.0",
-  "type": "module",
-  "private": true,
+  "name": "sokael-b12",
+  "version": "1.2.0",
+  "description": "Sokael B12 - Firebase + Neon + Cloudinary + Moderação IA",
+  "main": "server.js",
+  "engines": {
+    "node": "18.x"
+  },
   "scripts": {
-    "start": "node server.js",
-    "worker": "node worker.js",
-    "dev": "node --watch server.js"
+    "start": "node server.js"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.600.0",
-    "bullmq": "^5.12.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
-    "express-rate-limit": "^7.4.0",
-    "ioredis": "^5.4.1",
-    "meilisearch": "^0.44.0",
-    "multer": "^1.4.5-lts.1",
+    "firebase-admin": "^12.7.0",
+    "jsonwebtoken": "^9.0.2",
     "pg": "^8.12.0",
-    "sharp": "^0.33.4",
-    "cloudinary": "^2.5.1"
+    "socket.io": "^4.7.5"
   }
 }
